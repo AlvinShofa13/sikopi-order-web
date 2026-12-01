@@ -118,8 +118,10 @@ async def websocket_orders_endpoint(
     db: Session = Depends(get_db),
 ):
     # Kasir realtime: tolak koneksi tanpa token admin yang valid.
+    # Accept dulu sebelum close(4401) agar browser menerima close code 4401 (bukan 1006).
     if not is_valid_admin_token(db, token):
-        await websocket.close(code=4401)
+        await websocket.accept()
+        await websocket.close(code=4401, reason="Butuh login admin.")
         return
     await order_manager.connect(websocket)
     try:

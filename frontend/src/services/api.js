@@ -19,15 +19,43 @@ function redirectToGformFallback() {
   window.location.replace(GFORM_FALLBACK_URL)
 }
 
+const ADMIN_UNAUTHORIZED_EVENT = 'sikopi:admin-unauthorized'
+
+function clearStoredAdminSession() {
+  try {
+    if (typeof localStorage === 'undefined') return false
+    const hadSession = Boolean(
+      localStorage.getItem('sikopi_admin_token') ||
+      localStorage.getItem('sikopi_admin_logged_in') === 'true'
+    )
+    localStorage.removeItem('sikopi_admin_logged_in')
+    localStorage.removeItem('sikopi_admin_email')
+    localStorage.removeItem('sikopi_admin_token')
+    return hadSession
+  } catch {
+    return false
+  }
+}
+
+function notifyAdminUnauthorized() {
+  const hadSession = clearStoredAdminSession()
+  if (!hadSession) return
+  if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+    window.dispatchEvent(new CustomEvent(ADMIN_UNAUTHORIZED_EVENT))
+  }
+}
+
 async function request(endpoint, options = {}) {
   const url = `${API_BASE_URL}${endpoint}`
   const headers = { ...options.headers }
+  let sentAdminToken = false
 
   // Attach admin session token when present (backend guards admin routes).
   try {
     const token = localStorage.getItem('sikopi_admin_token')
     if (token && !headers['Authorization']) {
       headers['Authorization'] = `Bearer ${token}`
+      sentAdminToken = true
     }
   } catch {
     // non-browser / storage unavailable: proceed unauthenticated
@@ -59,6 +87,14 @@ async function request(endpoint, options = {}) {
       return { ok: true, data: null }
     }
     if (!res.ok) {
+      if (
+        res.status === 401 &&
+        endpoint !== '/auth/login' &&
+        endpoint !== '/auth/logout' &&
+        (sentAdminToken || (typeof localStorage !== 'undefined' && localStorage.getItem('sikopi_admin_logged_in') === 'true'))
+      ) {
+        notifyAdminUnauthorized()
+      }
       if (!options.skipFallback && [502, 503, 504].includes(res.status)) {
         redirectToGformFallback()
       }

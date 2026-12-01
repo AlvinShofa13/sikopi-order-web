@@ -786,6 +786,7 @@ export const useOrderStore = defineStore('order', () => {
     if (apiRes.ok && Array.isArray(apiRes.data)) {
       orderHistory.value = apiRes.data
     }
+    return apiRes
   }
 
   function handleIncomingOrder(newOrder) {

@@ -59,10 +59,32 @@ const menuForm = ref({
 
 // Realtime Synchronization & Audio Chime
 const isRealtimeActive = ref(false)
+const serverError = ref(null) // { title, detail } saat HTTP polling ke backend gagal (non-401)
+const wsDisconnected = ref(false)
+const isRetryingConnection = ref(false)
 let wsClient = null
 let wsReconnectTimer = null
+let wsFailCount = 0
 let pollTimer = null
 let prevOrderCount = 0
+
+const connectionIssue = computed(() => {
+  if (serverError.value) {
+    return {
+      type: 'error',
+      title: serverError.value.title,
+      message: serverError.value.detail
+    }
+  }
+  if (wsDisconnected.value) {
+    return {
+      type: 'warning',
+      title: 'Koneksi Realtime (WebSocket) Terputus',
+      message: 'Notifikasi pesanan instan sedang terputus — data sementara tetap disinkronkan otomatis tiap 3 detik. Klik "Sambungkan Ulang" atau muat ulang halaman jika berlanjut.'
+    }
+  }
+  return null
+})
 
 function playNewOrderChime() {
   try {
@@ -100,19 +122,29 @@ function playNewOrderChime() {
 }
 
 function connectWebSocket() {
+  if (!adminStore.isAuthenticated) return
   try {
     if (wsClient) {
+      wsClient.onclose = null
+      wsClient.onerror = null
       wsClient.close()
       wsClient = null
     }
 
     const wsToken = adminStore.authToken || (typeof localStorage !== 'undefined' ? localStorage.getItem('sikopi_admin_token') : '') || ''
+    if (!wsToken) return
     const wsUrl = api.orders.wsUrl(wsToken)
 
     wsClient = new WebSocket(wsUrl)
 
     wsClient.onopen = () => {
+      const wasDisconnected = wsDisconnected.value
       isRealtimeActive.value = true
+      wsFailCount = 0
+      wsDisconnected.value = false
+      if (wasDisconnected && !serverError.value) {
+        showToast('Koneksi realtime kembali terhubung.', 'success')
+      }
     }
 
     wsClient.onmessage = (event) => {
@@ -140,12 +172,20 @@ function connectWebSocket() {
 
     wsClient.onclose = (event) => {
       isRealtimeActive.value = false
-      // 4401 = sesi admin tidak valid: jangan reconnect membabi-buta.
+      // 4401 = sesi admin tidak valid: bersihkan sesi dan hentikan reconnect.
       if (event && event.code === 4401) {
-        showToast('Sesi admin berakhir. Silakan login ulang.', 'error')
+        adminStore.clearSession({
+          expired: true,
+          message: 'Sesi realtime admin ditolak oleh server (kode 4401). Token sesi sudah berakhir atau database server berubah — silakan login ulang.'
+        })
         return
       }
       if (adminStore.isAuthenticated) {
+        wsFailCount += 1
+        if (wsFailCount >= 2) {
+          wsDisconnected.value = true
+        }
+        if (wsReconnectTimer) clearTimeout(wsReconnectTimer)
         wsReconnectTimer = setTimeout(connectWebSocket, 3000)
       }
     }
@@ -159,7 +199,34 @@ function connectWebSocket() {
 }
 
 async function syncRealtimeOrders() {
-  await store.refreshOrdersFromDB()
+  if (!adminStore.isAuthenticated) return
+  const res = await store.refreshOrdersFromDB()
+  if (!adminStore.isAuthenticated) return
+
+  if (res && !res.ok) {
+    if (res.status !== 401) {
+      const wasHealthy = !serverError.value
+      const isServerFault = typeof res.status === 'number' && res.status >= 500
+      serverError.value = {
+        title: isServerFault
+          ? `Server Backend Bermasalah (HTTP ${res.status})`
+          : 'Koneksi ke Server Backend Terputus',
+        detail: isServerFault
+          ? `Gagal memuat data pesanan (${res.error || 'Kesalahan server'}). Periksa layanan backend FastAPI, lalu klik "Sambungkan Ulang".`
+          : `Tidak dapat menjangkau server (${res.error || 'Jaringan terputus'}). Pastikan server backend & koneksi internet/Tailscale aktif, lalu klik "Sambungkan Ulang".`
+      }
+      if (wasHealthy) {
+        showToast(serverError.value.title + '. Cek koneksi backend.', 'error')
+      }
+    }
+    return
+  }
+
+  if (serverError.value) {
+    serverError.value = null
+    showToast('Koneksi ke server kembali normal.', 'success')
+  }
+
   const newCount = store.orderHistory.length
   if (prevOrderCount > 0 && newCount > prevOrderCount) {
     playNewOrderChime()
@@ -168,7 +235,26 @@ async function syncRealtimeOrders() {
   prevOrderCount = newCount
 }
 
+async function retryBackendConnection() {
+  if (!adminStore.isAuthenticated || isRetryingConnection.value) return
+  isRetryingConnection.value = true
+  try {
+    wsFailCount = 0
+    connectWebSocket()
+    await syncRealtimeOrders()
+    if (adminStore.isAuthenticated) {
+      await Promise.all([fetchModeSettings(), refreshWaStatus()])
+    }
+  } finally {
+    isRetryingConnection.value = false
+  }
+}
+
 function startRealtimeSync() {
+  if (!adminStore.isAuthenticated) return
+  serverError.value = null
+  wsDisconnected.value = false
+  wsFailCount = 0
   connectWebSocket()
   syncRealtimeOrders()
   // 3-second heartbeat polling fallback for guaranteed sync
@@ -177,14 +263,40 @@ function startRealtimeSync() {
 }
 
 function stopRealtimeSync() {
-  if (wsReconnectTimer) clearTimeout(wsReconnectTimer)
-  if (pollTimer) clearInterval(pollTimer)
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer)
+    wsReconnectTimer = null
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
   if (wsClient) {
+    wsClient.onclose = null
+    wsClient.onerror = null
     wsClient.close()
     wsClient = null
   }
   isRealtimeActive.value = false
+  wsDisconnected.value = false
+  wsFailCount = 0
 }
+
+watch(() => adminStore.isAuthenticated, (authed, wasAuthed) => {
+  if (wasAuthed && !authed) {
+    stopRealtimeSync()
+    serverError.value = null
+    if (waPollTimer.value) {
+      clearInterval(waPollTimer.value)
+      waPollTimer.value = null
+    }
+    waPollIntervalMs.value = 0
+    if (adminStore.sessionExpired) {
+      loginError.value = ''
+      showToast('Sesi admin berakhir atau tidak valid. Silakan login ulang.', 'error')
+    }
+  }
+})
 
 function handleVisibilityChange() {
   if (typeof document !== 'undefined' && document.visibilityState === 'visible' && adminStore.isAuthenticated) {
@@ -485,6 +597,7 @@ function handleLogout() {
     clearInterval(waPollTimer.value)
     waPollTimer.value = null
   }
+  waPollIntervalMs.value = 0
   adminStore.logout()
   showToast('Anda telah keluar dari sesi admin.')
 }
@@ -709,6 +822,7 @@ function scheduleWaPoll(intervalMs) {
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (!adminStore.isAuthenticated) return
     await store.fetchWaStatus()
+    if (!adminStore.isAuthenticated) return
     const nextMs = store.waConnected ? 30000 : 5000
     if (nextMs !== waPollIntervalMs.value) {
       scheduleWaPoll(nextMs)
@@ -717,7 +831,9 @@ function scheduleWaPoll(intervalMs) {
 }
 
 async function refreshWaStatus() {
+  if (!adminStore.isAuthenticated) return
   await store.fetchWaStatus()
+  if (!adminStore.isAuthenticated) return
   // 5 detik saat menunggu QR pairing; 30 detik ringan saat sudah terhubung agar status selalu sinkron
   scheduleWaPoll(store.waConnected ? 30000 : 5000)
 }
@@ -1776,6 +1892,26 @@ async function handleResetBranding() {
           <h1 class="brand-heading">{{ store.brandName || 'SIKopi' }} Admin & Kasir</h1>
           <p class="brand-sub">Masuk untuk mengelola pesanan, daftar menu, dan pencetakan struk.</p>
         </div>
+
+        <div v-if="adminStore.sessionExpired" class="session-notice-banner" role="alert">
+          <div class="session-notice-icon">
+            <AppIcon name="clock" :size="18" />
+          </div>
+          <div class="session-notice-body">
+            <strong class="session-notice-title">Sesi Admin Berakhir — Perlu Login Ulang</strong>
+            <p class="session-notice-text">
+              {{ adminStore.sessionExpiredMessage || 'Sesi login Anda sudah habis atau server/database baru saja diperbarui. Masukkan kembali email dan password admin di bawah untuk melanjutkan.' }}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="session-notice-close"
+            @click="adminStore.dismissSessionNotice()"
+            aria-label="Tutup pemberitahuan"
+          >
+            <AppIcon name="close" :size="14" />
+          </button>
+        </div>
         
         <form @submit.prevent="handleLogin" class="login-form">
           <div class="form-group">
@@ -1910,6 +2046,35 @@ async function handleResetBranding() {
       </header>
 
       <main class="container admin-main-content">
+        <!-- Pemberitahuan Gangguan Koneksi Server / WebSocket -->
+        <div
+          v-if="connectionIssue"
+          class="connection-alert-banner"
+          :class="`is-${connectionIssue.type}`"
+          role="alert"
+        >
+          <div class="connection-alert-content">
+            <div class="connection-alert-icon">
+              <AppIcon :name="connectionIssue.type === 'error' ? 'close' : 'clock'" :size="18" />
+            </div>
+            <div class="connection-alert-text">
+              <strong class="connection-alert-title">{{ connectionIssue.title }}</strong>
+              <p class="connection-alert-desc">{{ connectionIssue.message }}</p>
+            </div>
+          </div>
+          <div class="connection-alert-actions">
+            <button
+              type="button"
+              class="btn-connection-retry"
+              :disabled="isRetryingConnection"
+              @click="retryBackendConnection"
+            >
+              <AppIcon name="rotate-ccw" :size="14" />
+              <span>{{ isRetryingConnection ? 'Menyambungkan...' : 'Sambungkan Ulang' }}</span>
+            </button>
+          </div>
+        </div>
+
         <!-- 1. MODE OPERASIONAL (saling eksklusif) + GATEWAY WHATSAPP -->
         <section class="token-hero-card mode-card">
           <div class="token-hero-header">
@@ -4034,12 +4199,12 @@ async function handleResetBranding() {
           </div>
         </div>
       </div>
+    </div>
 
-      <!-- Toast Notification -->
-      <div v-if="toastMessage" class="toast-popup" :class="toastType">
-        <AppIcon :name="toastType === 'success' ? 'check' : 'close'" :size="16" />
-        <span>{{ toastMessage }}</span>
-      </div>
+    <!-- Toast Notification (aktif di layar Login maupun Dashboard) -->
+    <div v-if="toastMessage" class="toast-popup" :class="toastType" role="status" aria-live="polite">
+      <AppIcon :name="toastType === 'success' ? 'check' : 'close'" :size="16" />
+      <span>{{ toastMessage }}</span>
     </div>
   </div>
 </template>
@@ -4181,6 +4346,172 @@ async function handleResetBranding() {
   border-radius: var(--radius-md);
   font-size: 0.82rem;
   margin-bottom: 1.25rem;
+}
+
+.session-notice-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: #FFFBEB;
+  color: #92400E;
+  border: 1px solid #FCD34D;
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  margin-bottom: 1.25rem;
+}
+
+.session-notice-icon {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #FEF3C7;
+  color: #B45309;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.session-notice-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-notice-title {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 700;
+  color: #78350F;
+  margin-bottom: 3px;
+}
+
+.session-notice-text {
+  margin: 0;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: #92400E;
+}
+
+.session-notice-close {
+  flex-shrink: 0;
+  background: transparent;
+  border: none;
+  color: #B45309;
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.15s;
+}
+
+.session-notice-close:hover {
+  background: #FEF3C7;
+}
+
+.connection-alert-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  margin-bottom: 1.25rem;
+  box-shadow: var(--shadow-card);
+}
+
+.connection-alert-banner.is-error {
+  background: #FEF2F2;
+  border: 1px solid #FCA5A5;
+  color: #991B1B;
+}
+
+.connection-alert-banner.is-warning {
+  background: #FFFBEB;
+  border: 1px solid #FCD34D;
+  color: #92400E;
+}
+
+.connection-alert-content {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex: 1;
+  min-width: 220px;
+}
+
+.connection-alert-icon {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 1px;
+}
+
+.connection-alert-banner.is-error .connection-alert-icon {
+  background: #FEE2E2;
+  color: #DC2626;
+}
+
+.connection-alert-banner.is-warning .connection-alert-icon {
+  background: #FEF3C7;
+  color: #D97706;
+}
+
+.connection-alert-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.connection-alert-title {
+  display: block;
+  font-size: 0.9rem;
+  font-weight: 700;
+  margin-bottom: 2px;
+}
+
+.connection-alert-desc {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  opacity: 0.95;
+}
+
+.connection-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.btn-connection-retry {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-radius: var(--radius-md);
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  border: 1px solid currentColor;
+  background: #FFFFFF;
+  color: inherit;
+  transition: opacity 0.15s, background-color 0.15s;
+}
+
+.btn-connection-retry:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.btn-connection-retry:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 .btn-login-submit {
