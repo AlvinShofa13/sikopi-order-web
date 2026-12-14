@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { topMenus, paymentBreakdown, ordersToCsv, isOrderPaid, paymentLabel, isOrderCancelled } from '@/utils/salesAnalytics'
+import { topMenus, paymentBreakdown, ordersToCsv, isOrderPaid, paymentLabel, isOrderCancelled, itemRevenue, matchesBatchFilter } from '@/utils/salesAnalytics'
 
 const orders = [
   {
@@ -74,5 +74,102 @@ describe('salesAnalytics', () => {
     expect(isOrderPaid(null)).toBe(false)
     expect(paymentLabel({ payment: { paid: true } })).toBe('Lunas')
     expect(paymentLabel({ payment: { paid: false } })).toBe('Menunggu Pembayaran')
+  })
+})
+
+// ---- Pendapatan per item (paket bundel diuraikan) & filter batch ----
+const MENUS = [
+  { id: 'kopi', name: 'Kopi Susu', price: 10000, is_bundle: false },
+  { id: 'roti', name: 'Roti Bakar', price: 20000, is_bundle: false },
+  {
+    id: 'paket',
+    name: 'Paket Hemat',
+    price: 24000,
+    is_bundle: true,
+    bundle_items: JSON.stringify([
+      { id: 'kopi', quantity: 1 },
+      { id: 'roti', quantity: 1 }
+    ])
+  }
+]
+
+const itemLine = (over) => ({ id: 'kopi', name: 'Kopi Susu', price: 10000, quantity: 1, subtotal: 10000, ...over })
+const itemOrder = (items, over = {}) => ({ orderStatus: 'Selesai', items, ...over })
+
+describe('matchesBatchFilter', () => {
+  const onsite = { batch: null }
+  const batch3 = { batch: { id: 3 } }
+
+  it('semua filter lolos untuk all / kosong / tidak dikenal', () => {
+    expect(matchesBatchFilter(onsite, 'all')).toBe(true)
+    expect(matchesBatchFilter(batch3, 'all')).toBe(true)
+    expect(matchesBatchFilter(batch3, '')).toBe(true)
+    expect(matchesBatchFilter(batch3, 'aneh')).toBe(true)
+  })
+
+  it('onsite hanya cocok pesanan tanpa batch', () => {
+    expect(matchesBatchFilter(onsite, 'onsite')).toBe(true)
+    expect(matchesBatchFilter(batch3, 'onsite')).toBe(false)
+  })
+
+  it('batch:{id} hanya cocok batch tersebut', () => {
+    expect(matchesBatchFilter(batch3, 'batch:3')).toBe(true)
+    expect(matchesBatchFilter(batch3, 'batch:4')).toBe(false)
+    expect(matchesBatchFilter(onsite, 'batch:3')).toBe(false)
+  })
+})
+
+describe('itemRevenue', () => {
+  it('mengagregasi item biasa per nama, urut pendapatan menurun', () => {
+    const rows = itemRevenue([
+      itemOrder([itemLine({ quantity: 2, subtotal: 20000 })]),
+      itemOrder([itemLine({ id: 'roti', name: 'Roti Bakar', price: 20000, subtotal: 20000 })])
+    ], MENUS)
+    expect(rows.map((r) => r.name)).toEqual(['Kopi Susu', 'Roti Bakar'])
+    expect(rows[0]).toMatchObject({ qty: 2, orders: 1 })
+    expect(rows[0].revenue).toBeCloseTo(20000)
+    expect(rows).toHaveLength(2)
+  })
+
+  it('pesanan batal dikecualikan', () => {
+    const rows = itemRevenue([
+      itemOrder([itemLine({})], { orderStatus: 'Batal' }),
+      itemOrder([itemLine({ subtotal: 10000 })])
+    ], MENUS)
+    expect(rows).toHaveLength(1)
+    expect(rows[0].revenue).toBeCloseTo(10000)
+  })
+
+  it('paket bundel diuraikan ke item: pendapatan dialokasikan proporsional harga satuan', () => {
+    const rows = itemRevenue([
+      itemOrder([itemLine({ id: 'paket', name: 'Paket Hemat', price: 24000, quantity: 1, subtotal: 24000 })])
+    ], MENUS)
+    expect(rows.map((r) => r.name).sort()).toEqual(['Kopi Susu', 'Roti Bakar'])
+    const kopi = rows.find((r) => r.name === 'Kopi Susu')
+    const roti = rows.find((r) => r.name === 'Roti Bakar')
+    // 24000 dibagi 10000:20000 -> 8000 & 16000; paket sendiri tidak muncul.
+    expect(kopi.revenue).toBeCloseTo(8000)
+    expect(roti.revenue).toBeCloseTo(16000)
+    expect(kopi.qty).toBe(1)
+    expect(roti.qty).toBe(1)
+    expect(kopi.revenue + roti.revenue).toBeCloseTo(24000)
+  })
+
+  it('qty komponen dikalikan jumlah paket yang dibeli', () => {
+    const rows = itemRevenue([
+      itemOrder([itemLine({ id: 'paket', name: 'Paket Hemat', price: 24000, quantity: 2, subtotal: 48000 })])
+    ], MENUS)
+    const kopi = rows.find((r) => r.name === 'Kopi Susu')
+    expect(kopi.qty).toBe(2)
+    expect(kopi.revenue).toBeCloseTo(16000)
+  })
+
+  it('paket yang sudah tidak ada di menu dihitung apa adanya (nama snapshot)', () => {
+    const rows = itemRevenue([
+      itemOrder([itemLine({ id: 'paket-lama', name: 'Paket Lama', price: 15000, quantity: 1, subtotal: 15000 })])
+    ], MENUS)
+    expect(rows).toHaveLength(1)
+    expect(rows[0].name).toBe('Paket Lama')
+    expect(rows[0].revenue).toBeCloseTo(15000)
   })
 })

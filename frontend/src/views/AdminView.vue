@@ -8,7 +8,7 @@ import AdminPosPanel from '@/components/AdminPosPanel.vue'
 import { api } from '@/services/api'
 import { formatRupiah, isCustomImage, createToast, parseBundleItems, bundleContentsLabel, bundleSavings, parseVariants, parseVariantGroups, variantsLabel } from '@/utils/format'
 import { orderStatusText, pickupReminderText, waLink } from '@/utils/wa'
-import { topMenus, paymentBreakdown, ordersToCsv, downloadFromUrl, isOrderCancelled } from '@/utils/salesAnalytics'
+import { topMenus, paymentBreakdown, ordersToCsv, downloadFromUrl, isOrderCancelled, itemRevenue, matchesBatchFilter } from '@/utils/salesAnalytics'
 import { isBluetoothSupported, printReceiptViaBluetooth, getSavedPrinterName, forgetBluetoothPrinter } from '@/utils/bluetoothPrinter'
 import { generateDynamicQrisPayload, generateQrisDataUrl, getQrisImageUrl } from '@/utils/qris'
 
@@ -428,6 +428,16 @@ const activeOrderHistory = computed(() => {
   return orderHistory.value.filter(ord => !isOrderCancelled(ord))
 })
 
+// Pendapatan per item di tab Analisis: paket bundel diuraikan ke item penyusunnya
+// (lihat itemRevenue), bisa difilter per batch / on-site.
+const analisisBatchFilter = ref('all')
+const analisisBatchOrders = computed(() => {
+  return activeOrderHistory.value.filter(ord => matchesBatchFilter(ord, analisisBatchFilter.value))
+})
+const itemRevenueRows = computed(() => itemRevenue(analisisBatchOrders.value, menuItems.value))
+const itemRevenueTotal = computed(() => itemRevenueRows.value.reduce((sum, r) => sum + r.revenue, 0))
+const itemRevenueMax = computed(() => Math.max(1, ...itemRevenueRows.value.map(r => r.revenue)))
+
 const cancelledOrderHistory = computed(() => {
   return orderHistory.value.filter(ord => isOrderCancelled(ord))
 })
@@ -507,12 +517,7 @@ const filteredOrders = computed(() => {
   const batchFilter = selectedBatchFilter.value
 
   return orderHistory.value.filter(ord => {
-    if (batchFilter === 'onsite') {
-      if (ord.batch?.id != null) return false
-    } else if (batchFilter && batchFilter.startsWith('batch:')) {
-      const targetBatchId = batchFilter.slice(6)
-      if (String(ord.batch?.id ?? '') !== targetBatchId) return false
-    }
+    if (!matchesBatchFilter(ord, batchFilter)) return false
 
     if (!query) return true
     return ord.orderId.toLowerCase().includes(query) ||
@@ -2929,6 +2934,60 @@ async function handleResetBranding() {
             </div>
           </div>
 
+          <!-- Pendapatan per item (paket bundel diuraikan ke item penyusunnya) -->
+          <div class="analytics-card" style="margin-top: 1.25rem;">
+            <div class="item-revenue-head">
+              <h3 class="analytics-card-title" style="margin-bottom: 0;">
+                <AppIcon name="wallet" :size="16" />
+                <span>Pendapatan per Item</span>
+              </h3>
+              <select
+                v-model="analisisBatchFilter"
+                class="batch-filter-select"
+                aria-label="Filter pendapatan per item berdasarkan batch"
+                title="Filter pendapatan per item berdasarkan batch Open PO atau On-site"
+              >
+                <option value="all">Semua Batch &amp; Mode</option>
+                <option value="onsite">On-site / Tanpa Batch ({{ onsiteOrdersCount }})</option>
+                <option
+                  v-for="b in batchFilterOptions"
+                  :key="b.id"
+                  :value="`batch:${b.id}`"
+                >
+                  {{ b.name }}{{ b.status === 'open' ? ' (Aktif)' : '' }} ({{ b.count }})
+                </option>
+              </select>
+            </div>
+            <p class="rank-sub" style="margin: 0 0 1rem;">
+              Dihitung per item/menu individu — paket bundel diuraikan ke isi itemnya (bukan per paket),
+              pesanan batal dikecualikan. Total semua item = omset pada filter terpilih.
+            </p>
+            <div v-if="itemRevenueRows.length === 0" class="variant-empty">
+              Tidak ada penjualan pada filter batch ini.
+            </div>
+            <ol v-else class="rank-list">
+              <li v-for="(r, idx) in itemRevenueRows" :key="r.name" class="rank-row">
+                <span class="rank-num font-mono">{{ idx + 1 }}</span>
+                <div class="rank-info">
+                  <div class="rank-name-row">
+                    <strong>{{ r.name }}</strong>
+                    <span class="font-mono">{{ formatRupiah(r.revenue) }}</span>
+                  </div>
+                  <div class="rank-bar">
+                    <div class="rank-bar-fill" :style="{ width: ((r.revenue / itemRevenueMax) * 100).toFixed(1) + '%' }"></div>
+                  </div>
+                  <div class="rank-sub font-mono">
+                    {{ r.qty }} porsi · {{ r.orders }} pesanan ·
+                    {{ itemRevenueTotal > 0 ? ((r.revenue / itemRevenueTotal) * 100).toFixed(1).replace('.', ',') : '0,0' }}% dari total
+                  </div>
+                </div>
+              </li>
+            </ol>
+            <p v-if="itemRevenueRows.length > 0" class="pay-winner" style="margin-top: 1rem;">
+              Total pendapatan (filter ini): <strong>{{ formatRupiah(itemRevenueTotal) }}</strong>
+            </p>
+          </div>
+
           <!-- Ulasan & Rating Pelanggan -->
           <div class="analytics-card" style="margin-top: 1.25rem;">
             <h3 class="analytics-card-title">
@@ -5120,6 +5179,15 @@ async function handleResetBranding() {
   background: var(--color-primary-soft);
   border-radius: var(--radius-md);
   padding: 10px 12px;
+}
+
+.item-revenue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem 1rem;
+  margin-bottom: 0.5rem;
 }
 
 .table-search-row {
